@@ -4843,6 +4843,57 @@ mod tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[tokio::test]
+    async fn own_device_inventory_distinguishes_signatures_from_missing_keys() {
+        use matrix_sdk::test_utils::mocks::MatrixMockServer;
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+        use matrix_sdk_test::test_json::keys_query_sets::VerificationViolationTestData as Data;
+        use ruma::api::MatrixVersion;
+        use serde_json::json;
+
+        let server = MatrixMockServer::new().await;
+        let sdk = server
+            .client_builder()
+            .server_versions(vec![MatrixVersion::V1_13])
+            .logged_in_with_token("test".into(), Data::own_id().to_owned(), "PHONE".into())
+            .on_builder(|b| b.cross_process_store_config(CrossProcessLockConfig::SingleProcess))
+            .build()
+            .await;
+        let client = super::Client::new(sdk, None, None, None).await.unwrap();
+        let mut keys = Data::own_keys_query_response_1();
+        keys.device_keys.insert(
+            Data::own_id().to_owned(),
+            [Data::own_signed_device_keys(), Data::own_unsigned_device_keys()].into(),
+        );
+        server
+            .mock_query_keys()
+            .expect_access_token("test")
+            .ok_json(json!({
+                "device_keys": keys.device_keys,
+                "master_keys": keys.master_keys,
+                "self_signing_keys": keys.self_signing_keys,
+                "user_signing_keys": keys.user_signing_keys,
+            }))
+            .mount()
+            .await;
+        server
+            .mock_devices()
+            .expect_access_token("test")
+            .ok_json(json!({"devices": [
+                {"device_id": Data::own_signed_device_id()},
+                {"device_id": Data::own_unsigned_device_id()},
+                {"device_id": "MISSING"},
+            ]}))
+            .mount()
+            .await;
+        let devices = client.own_device_inventory().await.unwrap();
+        assert_eq!(devices[0].signed_by_owner, Some(true));
+        assert_eq!(devices[1].signed_by_owner, Some(false));
+        assert_eq!(devices[2].signed_by_owner, None);
+        assert_eq!(devices[2].last_seen_ms, None);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
     async fn own_device_inventory_preserves_unknown_signatures() {
         use matrix_sdk::test_utils::mocks::MatrixMockServer;
         use ruma::api::MatrixVersion;
