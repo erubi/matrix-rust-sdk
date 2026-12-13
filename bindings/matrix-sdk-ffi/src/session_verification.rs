@@ -161,6 +161,39 @@ impl SessionVerificationController {
         self.set_ongoing_verification_request(verification_request)
     }
 
+    /// Start SAS with exactly one other device of our account.
+    pub async fn request_own_device_verification(
+        &self,
+        device_id: String,
+    ) -> Result<(), ClientError> {
+        let current = self.encryption.get_own_device().await?;
+        let can_sign = self
+            .encryption
+            .cross_signing_status()
+            .await
+            .is_some_and(|status| status.has_self_signing);
+        if device_id.is_empty()
+            || !can_sign
+            || !current.is_some_and(|own| {
+                own.device_id().as_str() != device_id && own.is_cross_signed_by_owner()
+            })
+        {
+            return Err(ClientError::from_str("Cannot approve this device", None));
+        }
+        let device = self
+            .encryption
+            .get_device(self.user_identity.user_id(), device_id.as_str().into())
+            .await?
+            .ok_or_else(|| ClientError::from_str("Unknown device", None))?;
+        if device.is_cross_signed_by_owner() {
+            return Err(ClientError::from_str("Device already signed", None));
+        }
+        let request = device
+            .request_verification_with_methods(vec![VerificationMethod::SasV1])
+            .await?;
+        self.set_ongoing_verification_request(request)
+    }
+
     /// Request verification for the given user
     pub async fn request_user_verification(&self, user_id: String) -> Result<(), ClientError> {
         let user_id = UserId::parse(user_id)?;
