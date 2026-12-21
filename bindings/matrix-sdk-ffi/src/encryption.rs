@@ -742,6 +742,19 @@ impl Encryption {
         Ok(self.inner.backups().fetch_exists_on_server().await?)
     }
 
+    /// The default secret storage key ID from local sync, if set.
+    pub async fn synced_default_key_id(&self) -> Result<Option<String>, ClientError> {
+        Ok(self.inner.recovery().synced_default_key_id().await?)
+    }
+
+    /// Check the synced export of cross-signing secrets and the backup key.
+    /// This neither decrypts secrets nor changes the backup.
+    pub async fn secret_storage_status(
+        &self,
+    ) -> Result<recovery::SecretStorageStatus, ClientError> {
+        Ok(self.inner.recovery().secret_storage_status().await?)
+    }
+
     pub fn recovery_state(&self) -> RecoveryState {
         self.inner.recovery().state().into()
     }
@@ -1176,6 +1189,17 @@ impl UserIdentity {
         Ok(self.inner.withdraw_verification().await?)
     }
 
+    /// Manually verify this identity.
+    ///
+    /// For another user, this signs their Master key with our User-signing key
+    /// and uploads the signature, so every device of ours trusts them. It
+    /// fails if this device doesn't hold the private part of the User-signing
+    /// key. Callers should first check that [`UserIdentity::master_key()`]
+    /// is the key the user compared out of band.
+    pub(crate) async fn verify(&self) -> Result<(), ClientError> {
+        self.inner.verify().await.map_err(ClientError::from_err)
+    }
+
     /// Was this identity previously verified, and is no longer?
     pub fn has_verification_violation(&self) -> bool {
         self.inner.has_verification_violation()
@@ -1261,4 +1285,21 @@ impl OAuthCrossSigningResetInfo {
     pub fn as_auth_data(&self) -> AuthData {
         AuthData::OAuth { session: self.session.clone() }
     }
+}
+
+/// Parse the given PEM-encoded certificate, and determine if it matches the
+/// given User ID.
+///
+/// Returns `false` for unparsable certificates.
+///
+/// Everything after the first certificate in `certificate_pem` is ignored, so
+/// it is safe to pass a certificate chain.
+#[cfg(feature = "experimental-x509-identity-verification")]
+#[matrix_sdk_ffi_macros::export]
+pub fn x509_cert_matches_user_id(
+    user_id: String,
+    certificate_pem: String,
+) -> Result<bool, ClientError> {
+    let user_id = ruma::UserId::parse(&user_id)?;
+    Ok(matrix_sdk_base::crypto::x509::cert_matches_user_id(&user_id, &certificate_pem))
 }

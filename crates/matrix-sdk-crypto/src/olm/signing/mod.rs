@@ -62,6 +62,10 @@ pub struct PrivateCrossSigningIdentity {
 
 /// A struct containing information on whether any of our cross-signing keys
 /// differ from the public keys that exist on the server.
+///
+/// Only the private keys we hold are compared: a key we don't hold is never
+/// considered to differ. See
+/// [`PrivateCrossSigningIdentity::get_public_identity_diff()`] for details.
 #[derive(Debug, Clone)]
 pub struct DiffResult {
     /// Does the master key differ?
@@ -79,6 +83,10 @@ impl DiffResult {
     }
 
     /// Do none of the cross-signing keys differ?
+    ///
+    /// Each cross signing key is considered not to differ if we don't hold the
+    /// corresponding private key: a `true` result doesn't necessarily mean that
+    /// we hold the private parts of the public identity.
     pub fn none_differ(&self) -> bool {
         !self.master_differs && !self.self_signing_differs && !self.user_signing_differs
     }
@@ -369,6 +377,17 @@ impl PrivateCrossSigningIdentity {
         result
     }
 
+    /// Compare our private cross-signing keys with the public keys of the
+    /// given [`OwnUserIdentityData`].
+    ///
+    /// Only the private keys we hold are compared. If we don't hold the
+    /// private part of a key, it is reported as not differing, so an empty
+    /// private identity has no keys that differ from any public identity.
+    ///
+    /// This is useful to find out if any of our private keys are stale, but
+    /// [`DiffResult::none_differ()`] alone must not be used as proof that we
+    /// hold the private parts of the public identity. Check which keys we hold,
+    /// e.g. with [`PrivateCrossSigningIdentity::has_master_key()`], as well.
     pub(crate) async fn get_public_identity_diff(
         &self,
         public_identity: &OwnUserIdentityData,
@@ -827,7 +846,9 @@ mod tests {
     #[cfg(feature = "experimental-x509-identity-verification")]
     #[async_test]
     async fn test_private_identity_ignores_fallible_x509_signer() {
-        use std::{pin::Pin, time::Duration};
+        use std::time::Duration;
+
+        use matrix_sdk_common::BoxFuture;
 
         use crate::{
             SignatureError,
@@ -840,21 +861,11 @@ mod tests {
         struct FailingRawX509Signer;
 
         impl RawX509Signer for FailingRawX509Signer {
-            #[cfg(not(target_family = "wasm"))]
-            fn sign(
-                &self,
+            fn sign<'a>(
+                &'a self,
+                _signing_user_id: &'a UserId,
                 _message: Vec<u8>,
-            ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>> + Send>>
-            {
-                Box::pin(async { Err(SignatureError::MissingSigningKey) })
-            }
-
-            #[cfg(target_family = "wasm")]
-            fn sign(
-                &self,
-                _message: Vec<u8>,
-            ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>>>>
-            {
+            ) -> BoxFuture<'a, Result<RawX509Signature, SignatureError>> {
                 Box::pin(async { Err(SignatureError::MissingSigningKey) })
             }
 
