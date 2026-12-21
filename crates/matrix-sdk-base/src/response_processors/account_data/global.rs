@@ -54,7 +54,17 @@ impl Global {
                 Ok(e) => e,
                 Err(e) => {
                     let event_type: Option<String> = raw_event.get_field("type").ok().flatten();
-                    warn!(event_type, "Failed to deserialize a global account data event: {e}");
+                    // Reset clears the default with {}. Keep its raw replacement
+                    // even when it cannot be typed, so a previous key cannot
+                    // survive a clear or a malformed update in the local store.
+                    if event_type.as_deref() == Some("m.secret_storage.default_key") {
+                        raw_by_type.insert(
+                            GlobalAccountDataEventType::SecretStorageDefaultKey,
+                            raw_event.clone(),
+                        );
+                    } else {
+                        warn!(event_type, "Failed to deserialize a global account data event: {e}");
+                    }
                     continue;
                 }
             };
