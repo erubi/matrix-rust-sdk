@@ -31,6 +31,15 @@ impl Room {
         self.info.read().latest_event_value.timestamp()
     }
 
+    /// Return when the newest message of this room was sent.
+    ///
+    /// Contrary to [`Room::latest_event_timestamp`], a message that isn't
+    /// decrypted yet counts, and an edited message keeps the time it was first
+    /// sent. Messages still in the send queue don't count.
+    pub fn latest_message_timestamp(&self) -> Option<MilliSecondsSinceUnixEpoch> {
+        self.info.read().latest_message_timestamp
+    }
+
     /// Return the value of [`LatestEventValue::is_unsent`].
     pub fn latest_event_is_unsent(&self) -> bool {
         self.info.read().latest_event_value.is_unsent()

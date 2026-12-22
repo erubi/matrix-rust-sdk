@@ -12,9 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use matrix_sdk::{Client, Room, latest_events::LocalLatestEventValue};
+use matrix_sdk::{
+    Client, Room, deserialized_responses::TimelineEvent, latest_events::LocalLatestEventValue,
+};
 use matrix_sdk_base::latest_event::LatestEventValue as BaseLatestEventValue;
-use ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId};
+use ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedUserId,
+    events::{
+        AnyMessageLikeEventContent, AnySyncTimelineEvent,
+        room::message::{Relation, RoomMessageEventContent},
+    },
+};
 use tracing::trace;
 
 use crate::timeline::{
@@ -30,7 +38,8 @@ pub enum LatestEventValue {
 
     /// The latest event represents a remote event.
     Remote {
-        /// The timestamp of the remote event.
+        /// The timestamp of the remote event, or of the message it edits if
+        /// that message is in the event cache.
         timestamp: MilliSecondsSinceUnixEpoch,
 
         /// The sender of the remote event.
@@ -93,7 +102,9 @@ impl LatestEventValue {
         match value {
             BaseLatestEventValue::None => Self::None,
             BaseLatestEventValue::Remote(timeline_event) => {
-                let Some(timestamp) = timeline_event.timestamp() else {
+                let original_timestamp = edited_message_timestamp(room, &timeline_event).await;
+                let Some(timestamp) = original_timestamp.or_else(|| timeline_event.timestamp())
+                else {
                     return Self::None;
                 };
                 let Some(sender) = timeline_event.sender() else {
@@ -166,6 +177,30 @@ impl LatestEventValue {
             }
         }
     }
+}
+
+/// When the message edited by `event` was sent, if `event` is an edit and the
+/// message is in the event cache.
+async fn edited_message_timestamp(
+    room: &Room,
+    event: &TimelineEvent,
+) -> Option<MilliSecondsSinceUnixEpoch> {
+    let Ok(AnySyncTimelineEvent::MessageLike(message)) = event.raw().deserialize() else {
+        return None;
+    };
+    let Some(AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent {
+        relates_to: Some(Relation::Replacement(replacement)),
+        ..
+    })) = message.original_content()
+    else {
+        return None;
+    };
+
+    let client = room.client();
+    let (room_event_cache, _drop_handles) =
+        client.event_cache()?.room(room.room_id()).await.ok()?;
+
+    room_event_cache.find_event(&replacement.event_id).await.ok()??.timestamp()
 }
 
 #[cfg(test)]
@@ -378,6 +413,41 @@ mod tests {
                 }
             );
         })
+    }
+
+    /// An edit has the time of the message it edits, once that one is in the
+    /// event cache.
+    #[async_test]
+    async fn test_remote_edit_has_the_timestamp_of_the_original_message() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let f = EventFactory::new().sender(user_id!("@mnt_io:matrix.org"));
+        let room = server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id!("!r0")).add_timeline_event(
+                    f.text_msg("raclette").event_id(event_id!("$ev0")).server_ts(42),
+                ),
+            )
+            .await;
+
+        // Let the event cache process the sync.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let base_value = BaseLatestEventValue::Remote(RemoteLatestEventValue::from_plaintext(
+            f.text_msg("* fondue")
+                .edit(event_id!("$ev0"), RoomMessageEventContent::text_plain("fondue").into())
+                .event_id(event_id!("$ev1"))
+                .server_ts(99)
+                .into_raw_sync(),
+        ));
+        let value =
+            LatestEventValue::from_base_latest_event_value(base_value, &room, &client).await;
+
+        assert_matches!(value, LatestEventValue::Remote { timestamp, content, .. } => {
+            assert_eq!(u64::from(timestamp.get()), 42u64);
+            assert_eq!(content.as_message().unwrap().body(), "fondue");
+        });
     }
 
     #[async_test]

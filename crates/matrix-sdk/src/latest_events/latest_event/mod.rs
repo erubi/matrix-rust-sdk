@@ -23,7 +23,10 @@ pub use matrix_sdk_base::latest_event::{
     LatestEventValue, LocalLatestEventValue, RemoteLatestEventValue,
 };
 use matrix_sdk_base::{RoomInfoNotableUpdateReasons, RoomState};
-use ruma::{EventId, OwnedEventId, UserId, events::room::power_levels::RoomPowerLevels};
+use ruma::{
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, UserId,
+    events::room::power_levels::RoomPowerLevels,
+};
 use tracing::{error, info, instrument, trace, warn};
 
 use crate::{Room, event_cache::RoomEventCache, room::WeakRoom, send_queue::RoomSendQueueUpdate};
@@ -55,6 +58,10 @@ pub(super) struct LatestEvent {
 
     /// The latest event value.
     current_value: SharedObservable<LatestEventValue, AsyncLock>,
+
+    /// When the newest message of the room was sent. Always `None` for a
+    /// thread.
+    latest_message_timestamp: Option<MilliSecondsSinceUnixEpoch>,
 }
 
 impl LatestEvent {
@@ -66,6 +73,10 @@ impl LatestEvent {
             Some(_thread_id) => LatestEventValue::default(),
             None => weak_room.get().map(|room| room.latest_event()).unwrap_or_default(),
         };
+        let latest_message_timestamp = match thread_id {
+            Some(_thread_id) => None,
+            None => weak_room.get().and_then(|room| room.latest_message_timestamp()),
+        };
         let is_none = latest_event_value.is_none();
 
         With {
@@ -74,6 +85,7 @@ impl LatestEvent {
                 _thread_id: thread_id.map(ToOwned::to_owned),
                 buffer_of_values_for_local_events: BufferOfValuesForLocalEvents::new(),
                 current_value: SharedObservable::new_async(latest_event_value),
+                latest_message_timestamp,
             },
             with: is_none,
         }
@@ -102,6 +114,29 @@ impl LatestEvent {
     /// Returns whether back-paginating the room could yield a value that can't
     /// be computed from what's in memory or stored.
     pub async fn update_with_event_cache(
+        &mut self,
+        room_event_cache: &RoomEventCache,
+        own_user_id: &UserId,
+        power_levels: Option<&RoomPowerLevels>,
+    ) -> NeedMoreEvents {
+        if self._thread_id.is_none() {
+            self.latest_message_timestamp =
+                Builder::latest_message_timestamp(room_event_cache, self.latest_message_timestamp)
+                    .await;
+        }
+
+        let need_more_events =
+            self.update_value_with_event_cache(room_event_cache, own_user_id, power_levels).await;
+
+        // A new latest event has been stored along with the timestamp. Without
+        // one, e.g. because the message isn't decrypted yet, the timestamp is
+        // yet to be stored.
+        self.store_message_timestamp().await;
+
+        need_more_events
+    }
+
+    async fn update_value_with_event_cache(
         &mut self,
         room_event_cache: &RoomEventCache,
         own_user_id: &UserId,
@@ -270,6 +305,33 @@ impl LatestEvent {
         }
     }
 
+    /// Persist when the newest message of the room was sent, if the `RoomInfo`
+    /// has another value.
+    async fn store_message_timestamp(&self) {
+        if self._thread_id.is_some() {
+            return;
+        }
+
+        let Some(room) = self.weak_room.get() else {
+            return;
+        };
+        let timestamp = self.latest_message_timestamp;
+
+        if room.latest_message_timestamp() == timestamp {
+            return;
+        }
+
+        let result = room
+            .update_and_save_room_info(|mut info| {
+                info.set_latest_message_timestamp(timestamp);
+                (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
+            })
+            .await;
+        if let Err(error) = result {
+            error!(room_id = ?room.room_id(), ?error, "Failed to save the changes");
+        }
+    }
+
     /// Update the `RoomInfo` associated to this room to set the new
     /// [`LatestEventValue`], and persist it in the
     /// [`StateStore`][matrix_sdk_base::StateStore] (the one from
@@ -280,9 +342,14 @@ impl LatestEvent {
             warn!(room_id = ?self.weak_room.room_id(), "Cannot store the latest event value because the room cannot be accessed");
             return;
         };
+        let is_room = self._thread_id.is_none();
+        let latest_message_timestamp = self.latest_message_timestamp;
         let result = room
             .update_and_save_room_info(|mut info| {
                 info.set_latest_event(new_value);
+                if is_room {
+                    info.set_latest_message_timestamp(latest_message_timestamp);
+                }
                 (info, RoomInfoNotableUpdateReasons::LATEST_EVENT)
             })
             .await;
