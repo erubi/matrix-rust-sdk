@@ -29,6 +29,7 @@ use ruma::{
         AnyMessageLikeEventContent, AnySyncStateEvent, AnySyncTimelineEvent, SyncStateEvent,
         relation::Replacement,
         room::{
+            encrypted::Relation as EncryptedRelation,
             member::MembershipChange,
             message::{MessageType, Relation, RoomMessageEventContent},
             power_levels::RoomPowerLevels,
@@ -163,6 +164,28 @@ impl Builder {
         }
 
         (current_value_must_be_erased.then(LatestEventValue::default), need_more_events)
+    }
+
+    /// Find when the newest message of a room was sent.
+    ///
+    /// It returns `None` if no message is found in memory, or in the stored
+    /// chunks up to a gap.
+    pub async fn latest_message_timestamp(
+        room_event_cache: &RoomEventCache,
+    ) -> Option<MilliSecondsSinceUnixEpoch> {
+        match room_event_cache
+            .rfind_map_event_until_gap_by(MAX_STORED_CHUNKS_TO_SCAN, |event| {
+                is_message(event).then(|| event.timestamp()).flatten()
+            })
+            .await
+        {
+            Ok(RFindMapOutcome::Found(timestamp)) => Some(timestamp),
+            Ok(_) => None,
+            Err(err) => {
+                error!("Failed to look for the newest message: {err}");
+                None
+            }
+        }
     }
 
     pub async fn new_remote_for_invite(room: &Room) -> LatestEventValue {
@@ -688,6 +711,26 @@ fn filter_continue_with_edit(edited_event_id: OwnedEventId) -> ControlFlow<(), F
         current_value_must_be_erased: false,
         edited_event_id: Some(edited_event_id),
     })
+}
+
+/// Whether an event is a message, decrypted or not.
+///
+/// The relation of an encrypted event is in clear, so an edit or a reaction
+/// never counts as a message, even before it is decrypted.
+fn is_message(event: &TimelineEvent) -> bool {
+    let Ok(AnySyncTimelineEvent::MessageLike(event)) = event.raw().deserialize() else {
+        return false;
+    };
+
+    match event.original_content() {
+        Some(AnyMessageLikeEventContent::RoomEncrypted(content)) => !matches!(
+            content.relates_to,
+            Some(EncryptedRelation::Replacement(_) | EncryptedRelation::Annotation(_))
+        ),
+        Some(content) => filter_any_message_like_event_content(content, None).is_break(),
+        // The event has been redacted.
+        None => false,
+    }
 }
 
 /// Filter a [`TimelineEvent`].

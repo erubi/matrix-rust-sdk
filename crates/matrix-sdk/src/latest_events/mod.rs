@@ -1316,6 +1316,116 @@ mod tests {
         assert_pending!(latest_event_stream);
     }
 
+    /// The newest message orders its room even before it is decrypted. Edits,
+    /// reactions and redacted messages don't.
+    #[async_test]
+    async fn test_latest_message_timestamp() {
+        use ruma::events::{
+            relation::Annotation,
+            room::{
+                encrypted::{
+                    EncryptedEventScheme, MegolmV1AesSha2ContentInit, Relation, Replacement,
+                    RoomEncryptedEventContent,
+                },
+                message::RoomMessageEventContent,
+            },
+        };
+
+        let room_id = owned_room_id!("!r0");
+        let f = EventFactory::new().sender(user_id!("@mnt_io:matrix.org")).room(&room_id);
+        let encrypted = |event_id, timestamp: u64, relation| {
+            let scheme = EncryptedEventScheme::MegolmV1AesSha2(
+                MegolmV1AesSha2ContentInit {
+                    ciphertext: "ciphertext".to_owned(),
+                    sender_key: "key".to_owned(),
+                    device_id: "DEVICE".into(),
+                    session_id: "session".to_owned(),
+                }
+                .into(),
+            );
+            f.event(RoomEncryptedEventContent::new(scheme, relation))
+                .event_id(event_id)
+                .server_ts(timestamp)
+        };
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        client.base_client().get_or_create_room(&room_id, RoomState::Joined);
+        let room = client.get_room(&room_id).unwrap();
+
+        let mut room_info_updates = client.room_info_notable_update_receiver();
+        client.latest_events().await.unwrap().listen_to_room(&room_id).await.unwrap();
+
+        // Each event, and the timestamp expected after it.
+        let steps = [
+            (f.text_msg("raclette").event_id(event_id!("$0")).server_ts(10).into_raw_sync(), 10),
+            (
+                f.text_msg("* fondue")
+                    .edit(event_id!("$0"), RoomMessageEventContent::text_plain("fondue").into())
+                    .event_id(event_id!("$1"))
+                    .server_ts(20)
+                    .into_raw_sync(),
+                10,
+            ),
+            (encrypted(event_id!("$2"), 30, None).into_raw_sync(), 30),
+            (
+                encrypted(
+                    event_id!("$3"),
+                    40,
+                    Some(Relation::Replacement(Replacement::new(owned_event_id!("$2")))),
+                )
+                .into_raw_sync(),
+                30,
+            ),
+            (
+                encrypted(
+                    event_id!("$4"),
+                    50,
+                    Some(Relation::Annotation(Annotation::new(
+                        owned_event_id!("$2"),
+                        "+1".to_owned(),
+                    ))),
+                )
+                .into_raw_sync(),
+                30,
+            ),
+            (
+                f.redaction(event_id!("$2"))
+                    .event_id(event_id!("$5"))
+                    .server_ts(60)
+                    .into_raw_sync(),
+                10,
+            ),
+        ];
+
+        for (event, expected) in steps {
+            let previous = room.latest_message_timestamp();
+            server
+                .sync_room(&client, JoinedRoomBuilder::new(&room_id).add_timeline_event(event))
+                .await;
+
+            // Let the tasks process the update.
+            sleep(Duration::from_millis(100)).await;
+
+            let expected = Some(MilliSecondsSinceUnixEpoch(expected.try_into().unwrap()));
+            assert_eq!(room.latest_message_timestamp(), expected);
+
+            // A new timestamp is announced even if the latest event is the
+            // same, and only once if both are new.
+            let mut announced = 0;
+            while let Ok(update) = room_info_updates.try_recv() {
+                if update.reasons.contains(RoomInfoNotableUpdateReasons::LATEST_EVENT) {
+                    announced += 1;
+                }
+            }
+            assert!(announced <= 1);
+            assert!(announced == 1 || previous == expected);
+        }
+
+        // The latest event itself still skips what isn't decrypted.
+        assert_eq!(room.latest_event().event_id().as_deref(), Some(event_id!("$1")));
+    }
+
     #[async_test]
     async fn test_latest_event_value_is_initialized_by_the_event_cache_lazily() {
         let room_id = owned_room_id!("!r0");
