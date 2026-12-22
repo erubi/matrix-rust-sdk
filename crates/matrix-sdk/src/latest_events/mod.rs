@@ -72,13 +72,16 @@ use tokio::{
     select,
     sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, broadcast, mpsc},
 };
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::{
     client::WeakClient,
     event_cache::{EventCache, RoomEventCacheGenericUpdate},
     room::WeakRoom,
-    send_queue::{RoomSendQueueUpdate, SendQueue, SendQueueUpdate},
+    send_queue::{
+        LocalEcho, RoomSendQueueError, RoomSendQueueStorageError, RoomSendQueueUpdate, SendQueue,
+        SendQueueUpdate,
+    },
 };
 
 /// The entry point to fetch the [`LatestEventValue`] for rooms or threads.
@@ -281,7 +284,33 @@ impl RegisteredRooms {
         room_id: &RoomId,
         thread_id: Option<&EventId>,
     ) -> Result<Option<RwLockReadGuard<'_, RoomLatestEvents>>, LatestEventsError> {
-        fn create_and_insert_room_latest_events(
+        /// The local events the send queue of a room already holds.
+        ///
+        /// The store is read first, so that a send queue is only created for a
+        /// room that needs one.
+        async fn load_local_echoes(
+            weak_client: &WeakClient,
+            room_id: &RoomId,
+        ) -> Result<Vec<LocalEcho>, RoomSendQueueError> {
+            let Some(room) = weak_client.get().and_then(|client| client.get_room(room_id)) else {
+                return Ok(Vec::new());
+            };
+
+            let requests = room
+                .client()
+                .state_store()
+                .load_send_queue_requests(room_id)
+                .await
+                .map_err(RoomSendQueueStorageError::from)?;
+
+            if requests.is_empty() {
+                return Ok(Vec::new());
+            }
+
+            room.send_queue().local_echoes().await
+        }
+
+        async fn create_and_insert_room_latest_events(
             room_id: &RoomId,
             rooms: &mut HashMap<OwnedRoomId, RoomLatestEvents>,
             weak_client: &WeakClient,
@@ -293,6 +322,19 @@ impl RegisteredRooms {
                     WeakRoom::new(weak_client.clone(), room_id.to_owned()),
                     event_cache,
                 ));
+
+            // The `LatestEventValue` is restored from the `RoomInfo`, but the
+            // local events it depends on live in the send queue. The caller
+            // holds the lock on `rooms`: updates sent from now on are computed
+            // once these are restored.
+            match load_local_echoes(weak_client, room_id).await {
+                Ok(local_echoes) => {
+                    room_latest_events.write().await.restore_local(local_echoes).await;
+                }
+                Err(error) => {
+                    error!(?room_id, ?error, "Failed to restore the local events");
+                }
+            }
 
             // Insert the new `RoomLatestEvents`.
             rooms.insert(room_id.to_owned(), room_latest_events);
@@ -327,7 +369,8 @@ impl RegisteredRooms {
                         &self.weak_client,
                         &self.event_cache,
                         &self.latest_event_queue_sender,
-                    );
+                    )
+                    .await;
                 }
 
                 if let Some(room_latest_event) = rooms.get(room_id) {
@@ -365,7 +408,8 @@ impl RegisteredRooms {
                                 &self.weak_client,
                                 &self.event_cache,
                                 &self.latest_event_queue_sender,
-                            );
+                            )
+                            .await;
                         }
 
                         RwLockWriteGuard::try_downgrade_map(rooms, |rooms| rooms.get(room_id)).ok()

@@ -29,7 +29,12 @@ use ruma::{
 };
 use tracing::{error, info, instrument, trace, warn};
 
-use crate::{Room, event_cache::RoomEventCache, room::WeakRoom, send_queue::RoomSendQueueUpdate};
+use crate::{
+    Room,
+    event_cache::RoomEventCache,
+    room::WeakRoom,
+    send_queue::{LocalEcho, RoomSendQueueUpdate},
+};
 
 /// Whether back-paginating a room could give its latest event a value it cannot
 /// compute from what's in memory or stored, i.e. whether a gap was reached
@@ -88,6 +93,15 @@ impl LatestEvent {
                 latest_message_timestamp,
             },
             with: is_none,
+        }
+    }
+
+    /// Restore the values of the local events the send queue already holds.
+    pub async fn restore_local(&mut self, local_echoes: Vec<LocalEcho>) {
+        if let Some(value) =
+            Builder::restore_local(local_echoes, &mut self.buffer_of_values_for_local_events)
+        {
+            self.update(value).await;
         }
     }
 

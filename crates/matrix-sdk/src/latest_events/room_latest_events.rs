@@ -30,7 +30,7 @@ use crate::{
         back_pagination_queue::{self, BackPaginationRequest},
     },
     room::WeakRoom,
-    send_queue::RoomSendQueueUpdate,
+    send_queue::{LocalEcho, RoomSendQueueUpdate},
 };
 
 /// Type holding the [`LatestEvent`] for a room and for all its threads.
@@ -128,6 +128,12 @@ pub(super) struct RoomLatestEventsWriteGuard {
 }
 
 impl RoomLatestEventsWriteGuard {
+    /// Restore the latest event of the room from the local events the send
+    /// queue already holds.
+    pub async fn restore_local(&mut self, local_echoes: Vec<LocalEcho>) {
+        self.inner.for_the_room.restore_local(local_echoes).await;
+    }
+
     /// Check whether this [`RoomLatestEvents`] has a latest event for a
     /// particular thread.
     pub fn has_thread(&self, thread_id: &EventId) -> bool {
