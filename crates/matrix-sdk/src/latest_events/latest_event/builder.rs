@@ -97,7 +97,18 @@ impl Builder {
                         current_value_must_be_erased: erased,
                         edited_event_id,
                     }) => {
-                        current_value_must_be_erased = erased;
+                        // Older events don't undo the erasing.
+                        current_value_must_be_erased |= erased;
+
+                        // The current value is an edit of this event, which has
+                        // been redacted: the redaction doesn't target the edit.
+                        if let Some(event_id) = event.event_id()
+                            && let Some(edit) = latest_edit_for_event.get(event_id)
+                            && edit.event_id() == current_event.event_id().as_deref()
+                            && is_redacted(event)
+                        {
+                            current_value_must_be_erased = true;
+                        }
 
                         if let Some(edited_event_id) = edited_event_id {
                             // This is an edit. Store it if we haven't seen an
@@ -731,6 +742,14 @@ fn is_message(event: &TimelineEvent) -> bool {
         // The event has been redacted.
         None => false,
     }
+}
+
+/// Whether an event is message-like, and has been redacted.
+fn is_redacted(event: &TimelineEvent) -> bool {
+    matches!(
+        event.raw().deserialize(),
+        Ok(AnySyncTimelineEvent::MessageLike(event)) if event.original_content().is_none()
+    )
 }
 
 /// Filter a [`TimelineEvent`].
@@ -1773,8 +1792,10 @@ mod builder_tests {
         EventId, MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedTransactionId, event_id,
         events::{
             AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
-            AnyTimelineEvent, SyncMessageLikeEvent, reaction::ReactionEventContent,
-            relation::Annotation, room::message::RoomMessageEventContent,
+            AnyTimelineEvent, SyncMessageLikeEvent,
+            reaction::ReactionEventContent,
+            relation::Annotation,
+            room::message::{RedactedRoomMessageEventContent, RoomMessageEventContent},
         },
         owned_event_id, owned_room_id, room_id,
         serde::Raw,
@@ -2194,6 +2215,146 @@ mod builder_tests {
         // No candidate is found, so it SHOULD BE a `None`, but since we found a
         // `m.room.redaction` targeting our `current_value`, it MUST BE a
         // `Some(LatestEventValue::None)` to erase it.
+        assert_matches!(
+            Builder::new_remote(
+                &room_event_cache,
+                current_value,
+                user_id,
+                None,
+                MAX_STORED_CHUNKS_TO_SCAN
+            )
+            .await
+            .0,
+            Some(LatestEventValue::None)
+        );
+    }
+
+    /// The redacted event stays in the event cache, before its redaction.
+    #[async_test]
+    async fn test_remote_erases_a_redacted_latest_event_value_when_older_events_are_scanned() {
+        let room_id = room_id!("!r0");
+        let event_id = event_id!("$ev0");
+        let user_id = user_id!("@mnt_io:matrix.org");
+        let event_factory = EventFactory::new().sender(user_id).room(room_id);
+
+        let event_cache_store = MemoryStore::new();
+        event_cache_store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![
+                            event_factory
+                                .redacted(user_id, RedactedRoomMessageEventContent::new())
+                                .event_id(event_id)
+                                .into(),
+                            event_factory.redaction(event_id).into(),
+                        ],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _) = event_cache.room(room_id).await.unwrap();
+
+        let current_value = LatestEventValue::Remote(remote_room_message(event_id, "hello"));
+
+        assert_matches!(
+            Builder::new_remote(
+                &room_event_cache,
+                current_value,
+                user_id,
+                None,
+                MAX_STORED_CHUNKS_TO_SCAN
+            )
+            .await
+            .0,
+            Some(LatestEventValue::None)
+        );
+    }
+
+    /// The current value is the edit, whereas the redaction targets the original
+    /// event.
+    #[async_test]
+    async fn test_remote_erases_a_redacted_and_edited_latest_event_value() {
+        let room_id = room_id!("!r0");
+        let event_id = event_id!("$ev0");
+        let edit_id = event_id!("$ev1");
+        let user_id = user_id!("@mnt_io:matrix.org");
+        let event_factory = EventFactory::new().sender(user_id).room(room_id);
+
+        let event_cache_store = MemoryStore::new();
+        event_cache_store
+            .handle_linked_chunk_updates(
+                LinkedChunkId::Room(room_id),
+                vec![
+                    Update::NewItemsChunk {
+                        previous: None,
+                        new: ChunkIdentifier::new(0),
+                        next: None,
+                    },
+                    Update::PushItems {
+                        at: Position::new(ChunkIdentifier::new(0), 0),
+                        items: vec![
+                            event_factory
+                                .redacted(user_id, RedactedRoomMessageEventContent::new())
+                                .event_id(event_id)
+                                .into(),
+                            event_factory
+                                .text_msg("* goodbye")
+                                .event_id(edit_id)
+                                .edit(
+                                    event_id,
+                                    RoomMessageEventContent::text_plain("goodbye").into(),
+                                )
+                                .into(),
+                            event_factory.redaction(event_id).into(),
+                        ],
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _) = event_cache.room(room_id).await.unwrap();
+
+        let current_value = LatestEventValue::Remote(remote_room_message(edit_id, "goodbye"));
+
         assert_matches!(
             Builder::new_remote(
                 &room_event_cache,
