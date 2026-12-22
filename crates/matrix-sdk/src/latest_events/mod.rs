@@ -1426,6 +1426,58 @@ mod tests {
         assert_eq!(room.latest_event().event_id().as_deref(), Some(event_id!("$1")));
     }
 
+    /// A gap hides the newest message, which is still the newest one known.
+    #[async_test]
+    async fn test_latest_message_timestamp_after_a_gap() {
+        let room_id = owned_room_id!("!r0");
+        let f = EventFactory::new().sender(user_id!("@mnt_io:matrix.org")).room(&room_id);
+        let timestamp = |timestamp: u32| Some(MilliSecondsSinceUnixEpoch(timestamp.into()));
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        client.base_client().get_or_create_room(&room_id, RoomState::Joined);
+        let room = client.get_room(&room_id).unwrap();
+        client.latest_events().await.unwrap().listen_to_room(&room_id).await.unwrap();
+
+        let message = f.text_msg("raclette").event_id(event_id!("$0")).server_ts(10);
+        server
+            .sync_room(&client, JoinedRoomBuilder::new(&room_id).add_timeline_event(message))
+            .await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(room.latest_message_timestamp(), timestamp(10));
+
+        // No message is found after the gap.
+        let reaction = f.reaction(event_id!("$0"), "+1").event_id(event_id!("$1")).server_ts(20);
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(&room_id)
+                    .set_timeline_limited()
+                    .set_timeline_prev_batch("prev_batch")
+                    .add_timeline_event(reaction),
+            )
+            .await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(room.latest_message_timestamp(), timestamp(10));
+
+        // A newer message after the gap is found.
+        let message = f.text_msg("fondue").event_id(event_id!("$2")).server_ts(30);
+        server
+            .sync_room(&client, JoinedRoomBuilder::new(&room_id).add_timeline_event(message))
+            .await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(room.latest_message_timestamp(), timestamp(30));
+
+        // It is redacted, and the message before it is still behind the gap.
+        let redaction = f.redaction(event_id!("$2")).event_id(event_id!("$3")).server_ts(40);
+        server
+            .sync_room(&client, JoinedRoomBuilder::new(&room_id).add_timeline_event(redaction))
+            .await;
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(room.latest_message_timestamp(), None);
+        assert!(room.latest_event().is_none());
+    }
+
     #[async_test]
     async fn test_latest_event_value_is_initialized_by_the_event_cache_lazily() {
         let room_id = owned_room_id!("!r0");

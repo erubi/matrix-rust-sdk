@@ -179,24 +179,47 @@ impl Builder {
 
     /// Find when the newest message of a room was sent.
     ///
-    /// It returns `None` if no message is found in memory, or in the stored
-    /// chunks up to a gap.
+    /// `current_timestamp` is the previous result. As with
+    /// [`Builder::new_remote`], it is kept when no message is found, e.g.
+    /// because of a gap, unless that message has been redacted, or the room has
+    /// been emptied.
     pub async fn latest_message_timestamp(
         room_event_cache: &RoomEventCache,
+        current_timestamp: Option<MilliSecondsSinceUnixEpoch>,
     ) -> Option<MilliSecondsSinceUnixEpoch> {
-        match room_event_cache
+        let mut room_has_been_emptied = true;
+        let mut current_message_is_redacted = false;
+
+        let outcome = room_event_cache
             .rfind_map_event_until_gap_by(MAX_STORED_CHUNKS_TO_SCAN, |event| {
-                is_message(event).then(|| event.timestamp()).flatten()
+                room_has_been_emptied = false;
+
+                if is_message(event) {
+                    return event.timestamp();
+                }
+
+                // A redacted event keeps its timestamp.
+                current_message_is_redacted |=
+                    event.timestamp() == current_timestamp && is_redacted(event);
+
+                None
             })
-            .await
-        {
-            Ok(RFindMapOutcome::Found(timestamp)) => Some(timestamp),
-            Ok(_) => None,
+            .await;
+
+        match outcome {
+            Ok(RFindMapOutcome::Found(timestamp)) => return Some(timestamp),
+            Ok(
+                RFindMapOutcome::ReachedGap
+                | RFindMapOutcome::ReachedStart
+                | RFindMapOutcome::ReachedLimit,
+            ) => {}
             Err(err) => {
                 error!("Failed to look for the newest message: {err}");
-                None
+                return current_timestamp;
             }
         }
+
+        if room_has_been_emptied || current_message_is_redacted { None } else { current_timestamp }
     }
 
     pub async fn new_remote_for_invite(room: &Room) -> LatestEventValue {

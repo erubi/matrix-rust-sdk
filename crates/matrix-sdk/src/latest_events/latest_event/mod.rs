@@ -121,7 +121,8 @@ impl LatestEvent {
     ) -> NeedMoreEvents {
         if self._thread_id.is_none() {
             self.latest_message_timestamp =
-                Builder::latest_message_timestamp(room_event_cache).await;
+                Builder::latest_message_timestamp(room_event_cache, self.latest_message_timestamp)
+                    .await;
         }
 
         let need_more_events =
