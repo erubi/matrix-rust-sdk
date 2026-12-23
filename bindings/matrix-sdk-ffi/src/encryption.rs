@@ -742,19 +742,6 @@ impl Encryption {
         Ok(self.inner.backups().fetch_exists_on_server().await?)
     }
 
-    /// The default secret storage key ID from local sync, if set.
-    pub async fn synced_default_key_id(&self) -> Result<Option<String>, ClientError> {
-        Ok(self.inner.recovery().synced_default_key_id().await?)
-    }
-
-    /// Check the synced export of cross-signing secrets and the backup key.
-    /// This neither decrypts secrets nor changes the backup.
-    pub async fn secret_storage_status(
-        &self,
-    ) -> Result<recovery::SecretStorageStatus, ClientError> {
-        Ok(self.inner.recovery().secret_storage_status().await?)
-    }
-
     pub fn recovery_state(&self) -> RecoveryState {
         self.inner.recovery().state().into()
     }
