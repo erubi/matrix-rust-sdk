@@ -9,11 +9,11 @@ app needs. The app uses them through
 
 Each upstream version we build on has its own branch, `fork/<version>`. It
 starts at an upstream commit, and our changes sit on top as one commit each.
-`main` is a plain copy of upstream, so GitHub's **Sync fork** is safe to use on
-it. Never commit to it.
+The newest one is the repository's default branch. `main` is a plain copy of
+upstream, so never commit to it.
 
-To see everything we carry, with `upstream` as the remote for
-`matrix-org/matrix-rust-sdk`:
+The commands here use `upstream` as the remote for `matrix-org/matrix-rust-sdk`
+and `origin` for this fork. To see everything we carry:
 
 ```shell
 git log --oneline $(git merge-base upstream/main fork/26.12.22)..fork/26.12.22
@@ -61,6 +61,22 @@ lock. Breaking this rule froze sync in `26.12.22-fork.1`.
    possible, since upstream changes the existing ones often.
 4. Add a row to the table above.
 
+## Syncing `main`
+
+Sync `main` whenever you like. Updates start from upstream directly, so it
+doesn't matter if `main` is behind.
+
+```shell
+git fetch upstream main
+git push origin upstream/main:main
+```
+
+This needs no force. If the push is rejected, `main` has commits it shouldn't.
+GitHub's **Sync fork** > **Update branch** does the same with `main` selected.
+Never choose **Discard commits** on a `fork/*` branch, since it removes our
+changes. `gh repo sync` fails when upstream has changed a workflow, unless its
+token has the `workflow` scope.
+
 ## Updating to a new upstream version
 
 Update about monthly, when we need something new, or right away for a security
@@ -89,7 +105,9 @@ fix. Smaller steps have fewer conflicts.
 5. Update the tables above and push the branch. The **Fork tests** workflow must
    pass. Disable any workflow upstream has added, under **Actions**.
 6. Publish a release from the Swift package, as its README describes.
-7. In the app, pin the new version exactly and run its messaging tests,
+7. Make the new branch the default in the repository's settings, so links to
+   this guide open the current one.
+8. In the app, pin the new version exactly and run its messaging tests,
    including the interop test between web and iOS, before merging. If anything
    fails, the app stays on the version it has.
 
