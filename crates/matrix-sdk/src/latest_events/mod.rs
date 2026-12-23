@@ -284,33 +284,7 @@ impl RegisteredRooms {
         room_id: &RoomId,
         thread_id: Option<&EventId>,
     ) -> Result<Option<RwLockReadGuard<'_, RoomLatestEvents>>, LatestEventsError> {
-        /// The local events the send queue of a room already holds.
-        ///
-        /// The store is read first, so that a send queue is only created for a
-        /// room that needs one.
-        async fn load_local_echoes(
-            weak_client: &WeakClient,
-            room_id: &RoomId,
-        ) -> Result<Vec<LocalEcho>, RoomSendQueueError> {
-            let Some(room) = weak_client.get().and_then(|client| client.get_room(room_id)) else {
-                return Ok(Vec::new());
-            };
-
-            let requests = room
-                .client()
-                .state_store()
-                .load_send_queue_requests(room_id)
-                .await
-                .map_err(RoomSendQueueStorageError::from)?;
-
-            if requests.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            room.send_queue().local_echoes().await
-        }
-
-        async fn create_and_insert_room_latest_events(
+        fn create_and_insert_room_latest_events(
             room_id: &RoomId,
             rooms: &mut HashMap<OwnedRoomId, RoomLatestEvents>,
             weak_client: &WeakClient,
@@ -323,21 +297,16 @@ impl RegisteredRooms {
                     event_cache,
                 ));
 
-            // The `LatestEventValue` is restored from the `RoomInfo`, but the
-            // local events it depends on live in the send queue. The caller
-            // holds the lock on `rooms`: updates sent from now on are computed
-            // once these are restored.
-            match load_local_echoes(weak_client, room_id).await {
-                Ok(local_echoes) => {
-                    room_latest_events.write().await.restore_local(local_echoes).await;
-                }
-                Err(error) => {
-                    error!(?room_id, ?error, "Failed to restore the local events");
-                }
-            }
-
             // Insert the new `RoomLatestEvents`.
             rooms.insert(room_id.to_owned(), room_latest_events);
+
+            // The `LatestEventValue` is restored from the `RoomInfo`, but the
+            // local events it depends on live in the send queue. Restoring them
+            // saves the `RoomInfo`, so it cannot happen here: a sync registers
+            // rooms while it holds the state store lock. The caller holds the
+            // lock on `rooms`, so this comes before any other update.
+            let _ = latest_event_queue_sender
+                .send(LatestEventQueueUpdate::Restore { room_id: room_id.to_owned() });
 
             // If the `LatestEventValue` restored by `RoomLatestEvents` is of
             // kind `None`, let's try to re-compute it without waiting on the
@@ -369,8 +338,7 @@ impl RegisteredRooms {
                         &self.weak_client,
                         &self.event_cache,
                         &self.latest_event_queue_sender,
-                    )
-                    .await;
+                    );
                 }
 
                 if let Some(room_latest_event) = rooms.get(room_id) {
@@ -408,8 +376,7 @@ impl RegisteredRooms {
                                 &self.weak_client,
                                 &self.event_cache,
                                 &self.latest_event_queue_sender,
-                            )
-                            .await;
+                            );
                         }
 
                         RwLockWriteGuard::try_downgrade_map(rooms, |rooms| rooms.get(room_id)).ok()
@@ -481,6 +448,13 @@ impl RegisteredRooms {
 /// to deal with.
 #[derive(Debug)]
 enum LatestEventQueueUpdate {
+    /// A room has been registered: the local events its send queue already holds
+    /// must be restored.
+    Restore {
+        /// The ID of the room that has been registered.
+        room_id: OwnedRoomId,
+    },
+
     /// An update from the [`EventCache`] happened.
     EventCache {
         /// The ID of the room that has triggered the update.
@@ -664,8 +638,57 @@ async fn compute_latest_events(
         }
     }
 
+    /// The local events the send queue of a room already holds.
+    ///
+    /// The store is read first, so that a send queue is only created for a room
+    /// that needs one.
+    async fn load_local_echoes(
+        weak_client: &WeakClient,
+        room_id: &RoomId,
+    ) -> Result<Vec<LocalEcho>, RoomSendQueueError> {
+        let Some(room) = weak_client.get().and_then(|client| client.get_room(room_id)) else {
+            return Ok(Vec::new());
+        };
+
+        let requests = room
+            .client()
+            .state_store()
+            .load_send_queue_requests(room_id)
+            .await
+            .map_err(RoomSendQueueStorageError::from)?;
+
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        room.send_queue().local_echoes().await
+    }
+
     for latest_event_queue_update in latest_event_queue_updates {
         match latest_event_queue_update {
+            LatestEventQueueUpdate::Restore { room_id } => {
+                let local_echoes =
+                    match load_local_echoes(&registered_rooms.weak_client, room_id).await {
+                        Ok(local_echoes) => local_echoes,
+                        Err(error) => {
+                            error!(?room_id, ?error, "Failed to restore the local events");
+                            continue;
+                        }
+                    };
+
+                if local_echoes.is_empty() {
+                    continue;
+                }
+
+                let ControlFlow::Break(mut room_latest_events) =
+                    room_latest_events_write_guard(registered_rooms, room_id).await
+                else {
+                    continue;
+                };
+
+                room_latest_events.restore_local(local_echoes).await;
+            }
+
             LatestEventQueueUpdate::EventCache { room_id } => {
                 let ControlFlow::Break(mut room_latest_events) =
                     room_latest_events_write_guard(registered_rooms, room_id).await
@@ -1625,6 +1648,12 @@ mod tests {
             );
             assert_matches!(
                 latest_event_queue_receiver.recv().await,
+                Some(LatestEventQueueUpdate::Restore { room_id }) => {
+                    assert_eq!(room_id, room_id_0);
+                }
+            );
+            assert_matches!(
+                latest_event_queue_receiver.recv().await,
                 Some(LatestEventQueueUpdate::EventCache { room_id }) => {
                     assert_eq!(room_id, room_id_0);
                 }
@@ -1639,6 +1668,12 @@ mod tests {
             assert_matches!(
                 room_latest_events.read().await.for_room().get().await,
                 LatestEventValue::LocalIsSending(_)
+            );
+            assert_matches!(
+                latest_event_queue_receiver.recv().await,
+                Some(LatestEventQueueUpdate::Restore { room_id }) => {
+                    assert_eq!(room_id, room_id_1);
+                }
             );
             assert!(latest_event_queue_receiver.is_empty());
         }

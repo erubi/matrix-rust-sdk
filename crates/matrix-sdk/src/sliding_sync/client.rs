@@ -556,17 +556,20 @@ async fn handle_receipts_extension(
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use std::{collections::BTreeMap, ops::Not};
+    use std::{collections::BTreeMap, ops::Not, time::Duration};
 
     use assert_matches::assert_matches;
     use matrix_sdk_base::{
         RequestedRequiredStates, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomState,
-        notification_settings::RoomNotificationMode,
+        latest_event::LatestEventValue, notification_settings::RoomNotificationMode,
     };
+    use matrix_sdk_common::{sleep::sleep, timeout::timeout};
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
         api::{FeatureFlag, client::discovery::get_supported_versions},
-        assign, event_id, room_id,
+        assign, event_id,
+        events::room::message::RoomMessageEventContent,
+        room_id,
         serde::Raw,
         user_id,
     };
@@ -963,6 +966,54 @@ mod tests {
 
         // The latest event “listener” for this room has been enabled.
         assert!(client.latest_events().await.unwrap().is_listening_to_room(room_id).await);
+
+        Ok(())
+    }
+
+    #[async_test]
+    async fn test_sync_registers_a_room_with_a_queued_local_event() -> Result<()> {
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = room_id!("!r0");
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let room = client.get_room(room_id).unwrap();
+
+        // A local event is queued before anything listens to the room.
+        client.send_queue().set_enabled(false).await;
+        room.send_queue().send(RoomMessageEventContent::text_plain("queued").into()).await.unwrap();
+        assert!(client.latest_events().await.unwrap().is_listening_to_room(room_id).await.not());
+
+        let mut response = http::Response::new("0".to_owned());
+        response.rooms.insert(room_id.to_owned(), http::response::Room::default());
+
+        // Restoring the local event saves the room info, which must not wait for
+        // the lock the response is handled under.
+        let mut processor = SlidingSyncResponseProcessor::new(client.clone());
+        {
+            let state_store_guard = client.base_client().state_store_lock().lock().await;
+            timeout(
+                processor.handle_room_response(
+                    &response,
+                    &RequestedRequiredStates::default(),
+                    &state_store_guard,
+                ),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("Handling the response must not deadlock")?;
+        }
+        processor.process_and_take_response().await?;
+
+        // The local event becomes the latest event.
+        timeout(
+            async {
+                while !matches!(room.latest_event(), LatestEventValue::LocalIsSending(_)) {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("The local event must be restored");
 
         Ok(())
     }
