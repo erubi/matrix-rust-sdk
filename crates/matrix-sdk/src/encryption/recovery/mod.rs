@@ -98,7 +98,10 @@ use ruma::{
         GlobalAccountDataEventType,
         key_backup::KeyBackupEventContent,
         secret::{request::SecretName, send::ToDeviceSecretSendEvent},
-        secret_storage::{default_key::SecretStorageDefaultKeyEvent, secret::SecretEventContent},
+        secret_storage::{
+            default_key::{SecretStorageDefaultKeyEvent, SecretStorageDefaultKeyEventContent},
+            secret::{AesHmacSha2EncryptedData, SecretEventContent},
+        },
     },
     serde::Raw,
 };
@@ -124,6 +127,17 @@ use self::{
 };
 use crate::encryption::{AuthData, CrossSigningResetAuthType, CrossSigningResetHandle};
 
+/// What this client's synced account data says about recovery secrets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+pub struct SecretStorageStatus {
+    /// The default secret storage key ID, if one is configured.
+    pub default_key_id: Option<String>,
+    /// All three cross-signing secrets and the backup key have encrypted
+    /// entries for this default. This does not verify their plaintext.
+    pub ready: bool,
+}
+
 /// The recovery manager for the [`Client`].
 #[derive(Debug)]
 pub struct Recovery {
@@ -139,6 +153,54 @@ impl Recovery {
         SecretName::CrossSigningSelfSigningKey,
         SecretName::RecoveryKey,
     ];
+
+    /// Read the default key ID locally. An empty event clears the default.
+    pub async fn synced_default_key_id(&self) -> crate::Result<Option<String>> {
+        let Some(raw) =
+            self.client.account().account_data::<SecretStorageDefaultKeyEventContent>().await?
+        else {
+            return Ok(None);
+        };
+        match raw.deserialize() {
+            Ok(content) if !content.key_id.is_empty() => Ok(Some(content.key_id)),
+            Ok(_) => Err(crate::Error::InsufficientData),
+            Err(_) if raw.deserialize_as_unchecked::<serde_json::Value>()? == json!({}) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Check the synced export independently of local private keys and backup
+    /// state. This does not contact the server, decrypt secrets or repair backup.
+    pub async fn secret_storage_status(&self) -> crate::Result<SecretStorageStatus> {
+        let Some(key_id) = self.synced_default_key_id().await? else {
+            return Ok(SecretStorageStatus::default());
+        };
+        let account = self.client.account();
+        for name in Self::KNOWN_SECRETS {
+            let event = account.account_data_raw(name.clone().into()).await?;
+            let payload = event
+                .and_then(|raw| raw.deserialize_as_unchecked::<SecretEventContent>().ok())
+                .and_then(|content| {
+                    content
+                        .encrypted
+                        .get(&key_id)?
+                        .deserialize_as::<AesHmacSha2EncryptedData>()
+                        .ok()
+                });
+            if !payload.is_some_and(|p| {
+                !p.iv.as_bytes().is_empty()
+                    && !p.ciphertext.as_bytes().is_empty()
+                    && !p.mac.as_bytes().is_empty()
+            }) {
+                return Ok(SecretStorageStatus { default_key_id: Some(key_id), ready: false });
+            }
+        }
+
+        // A sync can rotate the default while reading the individual events.
+        let default_key_id = self.synced_default_key_id().await?;
+        let ready = default_key_id.as_ref() == Some(&key_id);
+        Ok(SecretStorageStatus { default_key_id, ready })
+    }
 
     /// Get the current [`RecoveryState`] for this [`Client`].
     pub fn state(&self) -> RecoveryState {
@@ -843,6 +905,56 @@ pub(crate) mod tests {
         encryption::{recovery::types::RecoveryError, secret_storage::SecretStorageError},
         test_utils::mocks::MatrixMockServer,
     };
+
+    #[async_test]
+    async fn test_secret_storage_status_tracks_synced_recipients() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let recovery = client.encryption().recovery();
+        assert_eq!(recovery.secret_storage_status().await.unwrap(), Default::default());
+
+        let mut sync = matrix_sdk_test::SyncResponseBuilder::default();
+        sync.add_custom_global_account_data(json!({
+            "type": "m.secret_storage.default_key", "content": {"key": "current"}
+        }));
+        let payload = json!({"iv": "aXY", "ciphertext": "ZGF0YQ", "mac": "bWFj"});
+        for name in Recovery::KNOWN_SECRETS {
+            let id = if *name == SecretName::RecoveryKey { "old" } else { "current" };
+            sync.add_custom_global_account_data(json!({
+                "type": name, "content": {"encrypted": {(id): payload}}
+            }));
+        }
+        client.base_client().receive_sync_response(sync.build_sync_response()).await.unwrap();
+        let status = recovery.secret_storage_status().await.unwrap();
+        assert_eq!(status.default_key_id.as_deref(), Some("current"));
+        assert!(!status.ready);
+
+        for (mac, ready) in [("", false), ("bWFj", true)] {
+            sync.add_custom_global_account_data(json!({
+                "type": "m.megolm_backup.v1",
+                "content": {"encrypted": {"old": payload, "current": {
+                    "iv": "aXY", "ciphertext": "ZGF0YQ", "mac": mac
+                }}}
+            }));
+            client.base_client().receive_sync_response(sync.build_sync_response()).await.unwrap();
+            assert_eq!(recovery.secret_storage_status().await.unwrap().ready, ready);
+        }
+
+        for (content, invalid) in
+            [(json!({}), false), (json!({"bad": true}), true), (json!({"key": ""}), true)]
+        {
+            sync.add_custom_global_account_data(json!({
+                "type": "m.secret_storage.default_key", "content": content
+            }));
+            client.base_client().receive_sync_response(sync.build_sync_response()).await.unwrap();
+            let status = recovery.secret_storage_status().await;
+            if invalid {
+                assert!(status.is_err());
+            } else {
+                assert_eq!(status.unwrap(), Default::default());
+            }
+        }
+    }
 
     // If recovery fails due when importing a secret from secret storage, we
     // should get the `ImportError` variant of `SecretStorageError`. The
