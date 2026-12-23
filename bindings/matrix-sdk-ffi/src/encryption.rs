@@ -1176,6 +1176,17 @@ impl UserIdentity {
         Ok(self.inner.withdraw_verification().await?)
     }
 
+    /// Manually verify this identity.
+    ///
+    /// For another user, this signs their Master key with our User-signing key
+    /// and uploads the signature, so every device of ours trusts them. It
+    /// fails if this device doesn't hold the private part of the User-signing
+    /// key. Callers should first check that [`UserIdentity::master_key()`]
+    /// is the key the user compared out of band.
+    pub(crate) async fn verify(&self) -> Result<(), ClientError> {
+        self.inner.verify().await.map_err(ClientError::from_err)
+    }
+
     /// Was this identity previously verified, and is no longer?
     pub fn has_verification_violation(&self) -> bool {
         self.inner.has_verification_violation()
