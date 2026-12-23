@@ -29,6 +29,7 @@ use ruma::{
         AnyMessageLikeEventContent, AnySyncStateEvent, AnySyncTimelineEvent, SyncStateEvent,
         relation::Replacement,
         room::{
+            encrypted::Relation as EncryptedRelation,
             member::MembershipChange,
             message::{MessageType, Relation, RoomMessageEventContent},
             power_levels::RoomPowerLevels,
@@ -163,6 +164,51 @@ impl Builder {
         }
 
         (current_value_must_be_erased.then(LatestEventValue::default), need_more_events)
+    }
+
+    /// Find when the newest message of a room was sent.
+    ///
+    /// `current_timestamp` is the previous result. As with
+    /// [`Builder::new_remote`], it is kept when no message is found, e.g.
+    /// because of a gap, unless that message has been redacted, or the room has
+    /// been emptied.
+    pub async fn latest_message_timestamp(
+        room_event_cache: &RoomEventCache,
+        current_timestamp: Option<MilliSecondsSinceUnixEpoch>,
+    ) -> Option<MilliSecondsSinceUnixEpoch> {
+        let mut room_has_been_emptied = true;
+        let mut current_message_is_redacted = false;
+
+        let outcome = room_event_cache
+            .rfind_map_event_until_gap_by(MAX_STORED_CHUNKS_TO_SCAN, |event| {
+                room_has_been_emptied = false;
+
+                if is_message(event) {
+                    return event.timestamp();
+                }
+
+                // A redacted event keeps its timestamp.
+                current_message_is_redacted |=
+                    event.timestamp() == current_timestamp && is_redacted(event);
+
+                None
+            })
+            .await;
+
+        match outcome {
+            Ok(RFindMapOutcome::Found(timestamp)) => return Some(timestamp),
+            Ok(
+                RFindMapOutcome::ReachedGap
+                | RFindMapOutcome::ReachedStart
+                | RFindMapOutcome::ReachedLimit,
+            ) => {}
+            Err(err) => {
+                error!("Failed to look for the newest message: {err}");
+                return current_timestamp;
+            }
+        }
+
+        if room_has_been_emptied || current_message_is_redacted { None } else { current_timestamp }
     }
 
     pub async fn new_remote_for_invite(room: &Room) -> LatestEventValue {
@@ -688,6 +734,34 @@ fn filter_continue_with_edit(edited_event_id: OwnedEventId) -> ControlFlow<(), F
         current_value_must_be_erased: false,
         edited_event_id: Some(edited_event_id),
     })
+}
+
+/// Whether an event is a message, decrypted or not.
+///
+/// The relation of an encrypted event is in clear, so an edit or a reaction
+/// never counts as a message, even before it is decrypted.
+fn is_message(event: &TimelineEvent) -> bool {
+    let Ok(AnySyncTimelineEvent::MessageLike(event)) = event.raw().deserialize() else {
+        return false;
+    };
+
+    match event.original_content() {
+        Some(AnyMessageLikeEventContent::RoomEncrypted(content)) => !matches!(
+            content.relates_to,
+            Some(EncryptedRelation::Replacement(_) | EncryptedRelation::Annotation(_))
+        ),
+        Some(content) => filter_any_message_like_event_content(content, None).is_break(),
+        // The event has been redacted.
+        None => false,
+    }
+}
+
+/// Whether an event is message-like, and has been redacted.
+fn is_redacted(event: &TimelineEvent) -> bool {
+    matches!(
+        event.raw().deserialize(),
+        Ok(AnySyncTimelineEvent::MessageLike(event)) if event.original_content().is_none()
+    )
 }
 
 /// Filter a [`TimelineEvent`].

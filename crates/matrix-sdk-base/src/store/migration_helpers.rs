@@ -110,6 +110,7 @@ impl RoomInfoV1 {
             sync_info,
             encryption_state_synced,
             latest_event_value: LatestEventValue::None,
+            latest_message_timestamp: None,
             read_receipts: Default::default(),
             base_info: base_info.migrate(create),
             warned_about_unknown_room_version_rules: Arc::new(false.into()),

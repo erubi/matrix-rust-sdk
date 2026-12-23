@@ -22,8 +22,8 @@ use bitflags::bitflags;
 use eyeball::Subscriber;
 use matrix_sdk_common::{ROOM_VERSION_FALLBACK, ROOM_VERSION_RULES_FALLBACK};
 use ruma::{
-    EventId, MxcUri, OwnedEventId, OwnedMxcUri, OwnedRoomAliasId, OwnedRoomId, OwnedUserId,
-    RoomAliasId, RoomId, RoomVersionId,
+    EventId, MilliSecondsSinceUnixEpoch, MxcUri, OwnedEventId, OwnedMxcUri, OwnedRoomAliasId,
+    OwnedRoomId, OwnedUserId, RoomAliasId, RoomId, RoomVersionId,
     api::client::sync::sync_events::v3::RoomSummary as RumaSummary,
     events::{
         AnyPossiblyRedactedStateEventContent, AnyStrippedStateEvent, AnySyncStateEvent,
@@ -636,6 +636,11 @@ pub struct RoomInfo {
     #[serde(default)]
     pub(crate) latest_event_value: LatestEventValue,
 
+    /// When the newest message of this room was sent. See
+    /// [`Room::latest_message_timestamp`][super::Room::latest_message_timestamp].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) latest_message_timestamp: Option<MilliSecondsSinceUnixEpoch>,
+
     /// Information about read receipts for this room.
     #[serde(default)]
     pub(crate) read_receipts: ReadReceipts,
@@ -695,6 +700,7 @@ impl RoomInfo {
             sync_info: SyncInfo::NoState,
             encryption_state_synced: false,
             latest_event_value: LatestEventValue::default(),
+            latest_message_timestamp: None,
             read_receipts: Default::default(),
             base_info: Box::new(BaseRoomInfo::new()),
             warned_about_unknown_room_version_rules: Arc::new(false.into()),
@@ -1270,6 +1276,11 @@ impl RoomInfo {
         self.latest_event_value = new_value;
     }
 
+    /// Sets when the newest message of this room was sent.
+    pub fn set_latest_message_timestamp(&mut self, timestamp: Option<MilliSecondsSinceUnixEpoch>) {
+        self.latest_message_timestamp = timestamp;
+    }
+
     /// Updates the recency stamp of this room.
     ///
     /// Please read `Self::recency_stamp` to learn more.
@@ -1581,6 +1592,7 @@ mod tests {
             sync_info: SyncInfo::FullySynced,
             encryption_state_synced: true,
             latest_event_value: LatestEventValue::None,
+            latest_message_timestamp: None,
             base_info: Box::new(
                 assign!(BaseRoomInfo::new(), { pinned_events: Some(RoomPinnedEventsEventContent::new(vec![owned_event_id!("$a")]).into()) }),
             ),

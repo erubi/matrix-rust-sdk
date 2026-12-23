@@ -26,6 +26,7 @@ use crate::{
     },
     room_member::RoomMember,
     ruma::RtcCallIntent,
+    utils::Timestamp,
 };
 
 #[derive(Clone, uniffi::Enum)]
@@ -107,6 +108,10 @@ pub struct RoomInfo {
     /// Events causing mentions/highlights for the user, according to their
     /// notification settings.
     num_unread_mentions: u64,
+    /// When the newest message was sent. A message that isn't decrypted yet
+    /// counts, and an edited one keeps the time it was first sent. Messages
+    /// still in the send queue don't count.
+    latest_message_timestamp: Option<Timestamp>,
     /// The currently pinned event ids.
     pinned_event_ids: Vec<String>,
     /// The join rule for this room, if known.
@@ -206,6 +211,7 @@ impl RoomInfo {
             num_unread_messages: room.num_unread_messages(),
             num_unread_notifications: room.num_unread_notifications(),
             num_unread_mentions: room.num_unread_mentions(),
+            latest_message_timestamp: room.latest_message_timestamp().map(Into::into),
             pinned_event_ids,
             join_rule,
             history_visibility: room.history_visibility_or_default().try_into()?,
