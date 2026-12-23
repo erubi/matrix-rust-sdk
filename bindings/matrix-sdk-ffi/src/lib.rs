@@ -13,6 +13,7 @@ mod content_scanner;
 mod encryption;
 mod error;
 mod event;
+mod fork;
 mod helpers;
 #[cfg(not(target_family = "wasm"))]
 mod http_client;
