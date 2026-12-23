@@ -44,7 +44,7 @@ use crate::{
     Room,
     event_cache::{RFindMapOutcome, RoomEventCache},
     room::Invite,
-    send_queue::RoomSendQueueUpdate,
+    send_queue::{LocalEcho, LocalEchoContent, RoomSendQueueUpdate},
 };
 
 /// The maximum number of stored chunks [`Builder::new_remote`] reads, past the
@@ -251,9 +251,15 @@ impl Builder {
         own_user_id: &UserId,
         power_levels: Option<&RoomPowerLevels>,
     ) -> Option<LatestEventValue> {
-        use crate::send_queue::{LocalEcho, LocalEchoContent};
-
         match send_queue_update {
+            // The local event was queued while the buffer was being restored,
+            // see [`Self::restore_local`].
+            RoomSendQueueUpdate::NewLocalEvent(LocalEcho { transaction_id, .. })
+                if buffer_of_values_for_local_events.position(transaction_id).is_some() =>
+            {
+                None
+            }
+
             // A new local event is being sent.
             //
             // Let's create the `LatestEventValue` and push it in the buffer of values.
@@ -504,6 +510,66 @@ impl Builder {
             // Nothing to do here.
             RoomSendQueueUpdate::MediaUpload { .. } => None,
         }
+    }
+
+    /// Fill the buffer with the local events the send queue already holds, and
+    /// return the last [`LatestEventValue`] if any.
+    ///
+    /// The send queue outlives the buffer: local events queued by a previous
+    /// session trigger no [`RoomSendQueueUpdate::NewLocalEvent`] in this one.
+    pub fn restore_local(
+        local_echoes: Vec<LocalEcho>,
+        buffer_of_values_for_local_events: &mut BufferOfValuesForLocalEvents,
+    ) -> Option<LatestEventValue> {
+        let mut local_events = local_echoes
+            .into_iter()
+            .filter_map(|LocalEcho { transaction_id, content }| match content {
+                LocalEchoContent::Event { serialized_event, send_handle, send_error } => {
+                    Some((transaction_id, serialized_event, send_handle.created_at, send_error))
+                }
+                LocalEchoContent::React { .. } | LocalEchoContent::Redaction { .. } => None,
+            })
+            .collect::<Vec<_>>();
+
+        // The send queue lists the media events last, whenever they were
+        // queued.
+        local_events.sort_by_key(|(_, _, created_at, _)| *created_at);
+
+        let mut cannot_be_sent = false;
+
+        for (transaction_id, serialized_event, created_at, send_error) in local_events {
+            match serialized_event.deserialize() {
+                Ok(content) => {
+                    if filter_any_message_like_event_content(content, None).is_continue() {
+                        continue;
+                    }
+                }
+
+                Err(error) => {
+                    error!(?error, "Failed to deserialize a local event to restore");
+
+                    continue;
+                }
+            }
+
+            // All the local events following one that cannot be sent cannot be
+            // sent either.
+            cannot_be_sent |= send_error.is_some();
+
+            let local_value =
+                LocalLatestEventValue { timestamp: created_at, content: serialized_event };
+
+            buffer_of_values_for_local_events.push(
+                transaction_id,
+                if cannot_be_sent {
+                    LatestEventValue::LocalCannotBeSent(local_value)
+                } else {
+                    LatestEventValue::LocalIsSending(local_value)
+                },
+            );
+        }
+
+        buffer_of_values_for_local_events.last().map(|(_, value)| value.clone())
     }
 
     /// Get the last [`LatestEventValue`] from the local latest event values if
@@ -1808,7 +1874,7 @@ mod builder_tests {
         },
         event_cache::store::{EventCacheStore, MemoryStore},
         linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
-        store::{ChildTransactionId, SerializableEventContent, StoreConfig},
+        store::{ChildTransactionId, QueueWedgeError, SerializableEventContent, StoreConfig},
     };
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
@@ -3837,6 +3903,59 @@ mod builder_tests {
             assert_eq!(buffer.buffer.len(), 1);
             assert_matches!(&buffer.buffer[0].1, LatestEventValue::LocalIsSending(_));
         }
+    }
+
+    #[async_test]
+    async fn test_restore_local() {
+        let (client, _room_id, room_send_queue, room_event_cache) = local_prelude().await;
+        let user_id = client.user_id().unwrap();
+
+        let echo = |transaction_id: &str, body: &str, at: u32, error: Option<QueueWedgeError>| {
+            let transaction_id = OwnedTransactionId::from(transaction_id);
+            let mut content = new_local_echo_content(&room_send_queue, &transaction_id, body);
+            if let LocalEchoContent::Event { send_handle, send_error, .. } = &mut content {
+                send_handle.created_at = MilliSecondsSinceUnixEpoch(at.into());
+                *send_error = error;
+            }
+            LocalEcho { transaction_id, content }
+        };
+
+        // “C” is the newest, but isn't the last one of the send queue. “B”
+        // cannot be sent.
+        let mut buffer = BufferOfValuesForLocalEvents::new();
+        let value = Builder::restore_local(
+            vec![
+                echo("txnid0", "A", 1, None),
+                echo("txnid2", "C", 3, None),
+                echo("txnid1", "B", 2, Some(QueueWedgeError::CrossVerificationRequired)),
+            ],
+            &mut buffer,
+        );
+
+        assert_eq!(buffer.buffer.len(), 3);
+        assert_matches!(&buffer.buffer[0].1, LatestEventValue::LocalIsSending(_));
+        assert_matches!(&buffer.buffer[1].1, LatestEventValue::LocalCannotBeSent(_));
+
+        // “C” is the latest event, and waits for “B”.
+        let value = assert_local_value_matches_room_message_with_body!(
+            value,
+            LatestEventValue::LocalCannotBeSent => with body = "C"
+        );
+        assert_eq!(value.timestamp(), Some(MilliSecondsSinceUnixEpoch(3u32.into())));
+
+        // The update for a local event that has been restored is ignored.
+        let update = RoomSendQueueUpdate::NewLocalEvent(echo("txnid2", "C", 3, None));
+        assert!(
+            Builder::new_local(&update, &mut buffer, &room_event_cache, value, user_id, None)
+                .await
+                .is_none()
+        );
+        assert_eq!(buffer.buffer.len(), 3);
+
+        // Nothing to restore.
+        let mut buffer = BufferOfValuesForLocalEvents::new();
+        assert!(Builder::restore_local(vec![], &mut buffer).is_none());
+        assert!(buffer.is_empty());
     }
 
     #[async_test]

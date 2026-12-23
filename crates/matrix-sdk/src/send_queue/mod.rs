@@ -745,9 +745,12 @@ impl RoomSendQueue {
         &self,
     ) -> Result<(Vec<LocalEcho>, broadcast::Receiver<RoomSendQueueUpdate>), RoomSendQueueError>
     {
-        let local_echoes = self.inner.queue.local_echoes(self).await?;
+        Ok((self.local_echoes().await?, self.inner.update_sender.subscribe()))
+    }
 
-        Ok((local_echoes, self.inner.update_sender.subscribe()))
+    /// Returns the current local requests.
+    pub(crate) async fn local_echoes(&self) -> Result<Vec<LocalEcho>, RoomSendQueueError> {
+        Ok(self.inner.queue.local_echoes(self).await?)
     }
 
     /// A task that must be spawned in the async runtime, running in the
