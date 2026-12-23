@@ -1,0 +1,67 @@
+# Tests the crates this fork changes. See FORK.md.
+name: Fork tests
+
+on:
+  push:
+    branches: ["fork/**"]
+  pull_request:
+    branches: ["fork/**"]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keeps the build within the runner's disk.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  INSTA_UPDATE: no
+
+jobs:
+  test:
+    name: Test ${{ matrix.package }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - matrix-sdk-base
+          - matrix-sdk
+          - matrix-sdk-ui
+          - matrix-sdk-ffi
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+
+      - name: Install libsqlite
+        run: |
+          sudo apt-get update
+          sudo apt-get install libsqlite3-dev
+
+      - name: Load cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: "${{ matrix.package }}"
+
+      - name: Install nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v 2.90.11
+        with:
+          tool: nextest
+
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: cargo nextest run -p "$PACKAGE"
