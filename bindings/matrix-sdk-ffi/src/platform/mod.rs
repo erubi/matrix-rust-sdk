@@ -762,7 +762,7 @@ pub fn reload_tracing_file_writer(
 #[cfg(not(target_family = "wasm"))]
 fn setup_multithreaded_tokio_runtime() {
     async_compat::set_runtime_builder(Box::new(|| {
-        eprintln!("spawning a multithreaded tokio runtime");
+        info!("spawning a multithreaded tokio runtime");
 
         let mut builder = tokio::runtime::Builder::new_multi_thread();
         builder.enable_all();
@@ -777,7 +777,7 @@ fn setup_multithreaded_tokio_runtime() {
 #[cfg(not(target_family = "wasm"))]
 fn setup_lightweight_tokio_runtime() {
     async_compat::set_runtime_builder(Box::new(|| {
-        eprintln!("spawning a lightweight tokio runtime");
+        info!("spawning a lightweight tokio runtime");
 
         // Get the number of available cores through the system, if possible.
         let num_available_cores =
@@ -978,5 +978,37 @@ mod tests {
 
         assert!(filter.contains("matrix_sdk::event_cache::back_pagination_queue=trace"));
         assert!(filter.contains("matrix_sdk::event_cache=info"));
+    }
+
+    /// An app can outlive the console it was launched from, such as Xcode's.
+    /// Starting the runtime must not print to it, as a failed print panics.
+    #[test]
+    fn test_runtimes_start_without_stderr() {
+        const RUNTIME: &str = "MATRIX_SDK_FFI_TEST_RUNTIME";
+
+        // The runtime is created once per process, so each one starts in a child.
+        if let Ok(runtime) = std::env::var(RUNTIME) {
+            match runtime.as_str() {
+                "multithreaded" => super::setup_multithreaded_tokio_runtime(),
+                _ => super::setup_lightweight_tokio_runtime(),
+            }
+            async_compat::get_runtime_handle();
+            return;
+        }
+
+        for runtime in ["multithreaded", "lightweight"] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "platform::tests::test_runtimes_start_without_stderr"])
+                .arg("--nocapture")
+                .env(RUNTIME, runtime)
+                .stdout(std::process::Stdio::null())
+                .stderr(writer)
+                .status()
+                .unwrap();
+            assert!(status.success(), "the {runtime} runtime didn't start: {status}");
+        }
     }
 }

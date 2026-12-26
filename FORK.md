@@ -40,13 +40,14 @@ git log --oneline $(git merge-base upstream/main fork/26.12.22)..fork/26.12.22
 | Check an edit's own encryption | An unencrypted edit of an encrypted message must not become the room's latest message | `test_remote_edit_of_an_encrypted_event_must_be_encrypted` | Fixed upstream |
 | Erase a redacted latest event | Deleted messages must not stay in the conversation list | `test_remote_erases_a_redacted_*` | Fixed upstream |
 | Restore unsent messages as the latest event | The conversation list keeps showing a failed message after a relaunch | `test_restore_local`, `*_after_relaunch*`, `test_sync_registers_a_room_with_a_queued_local_event` | Fixed upstream |
+| Start the runtime without printing | A failed print panics, which ended the app when it outlived Xcode's console | `test_runtimes_start_without_stderr` | Fixed upstream |
 
 Our own bindings go in `bindings/matrix-sdk-ffi/src/fork.rs`. The exceptions are
 `verify` and `request_own_device_verification`, which need private fields of the
 types they extend, and `latest_message_timestamp`, which is a field of
 `RoomInfo`.
 
-The last four changes in the table are in the SDK's core latest event code, so
+The four changes to the latest event are in the SDK's core latest event code, so
 review them most carefully when upstream changes `crates/matrix-sdk/src/latest_events`.
 
 Sync holds the state store lock while it registers rooms for their latest
